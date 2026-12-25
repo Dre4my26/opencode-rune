@@ -339,6 +339,10 @@ enum MediaResolution {
     Ready(String),
     #[cfg(not(target_arch = "wasm32"))]
     AuthDownload(AuthMediaCandidate),
+    /// wasm32: the bytes still have to be read, and a browser request can only run inside a
+    /// rune task. The caller starts that work and completes the clip when it lands.
+    #[cfg(target_arch = "wasm32")]
+    AsyncBlob { req: String, mime: &'static str },
 }
 
 /// Resolves a video or audio file that has to be read through the server it lives on, rather
@@ -367,18 +371,17 @@ fn load_via_server(
             }
             #[cfg(target_arch = "wasm32")]
             {
-                // The browser's `<video>` cannot send an `Authorization` header, and `stream_url`
-                // deliberately refuses password-protected servers. Read the bytes through the
-                // authenticated API instead and hand the player a `blob:` URL, which is
-                // same-origin and needs no credentials.
+                // The browser media element cannot send an Authorization header, and stream_url
+                // deliberately refuses password-protected servers. The bytes are read through the
+                // authenticated API instead and handed to the player as a blob URL, which is
+                // same-origin and needs no credentials. A browser fetch may only run inside a
+                // rune task, so this returns the request to run rather than running it.
+                let _ = srv;
                 let (req, _ext) = video::remote_read_request(dir, path);
-                let mime = if is_audio { "audio/mpeg" } else { "video/mp4" };
-                match srv.get_media_bytes(&req) {
-                    Ok(bytes) => wasm_blob_url(&bytes, mime)
-                        .map(MediaResolution::Ready)
-                        .ok_or_else(|| LoadMediaError::NotFound(t!("rune.files.link.notFound").to_owned())),
-                    Err(_) => Err(LoadMediaError::NotFound(t!("rune.files.link.notFound").to_owned())),
-                }
+                Ok(MediaResolution::AsyncBlob {
+                    req,
+                    mime: if is_audio { "audio/mpeg" } else { "video/mp4" },
+                })
             }
         }
         srv => video::source(srv, dir, path)
@@ -432,6 +435,31 @@ fn wasm_blob_url(bytes: &[u8], mime: &str) -> Option<String> {
     opts.set_type(mime);
     let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).ok()?;
     web_sys::Url::create_object_url_with_blob(&blob).ok()
+}
+
+/// wasm32: reads the authenticated media inside a rune task, where a browser fetch can run,
+/// and completes the clip once the bytes arrive. Mirrors the native `spawn_auth_media_load`.
+#[cfg(target_arch = "wasm32")]
+fn spawn_wasm_media_load(
+    app: &App,
+    kind: session_view::media::ClipKind,
+    key: session_view::media::ClipKey,
+    token: u64,
+    href: String,
+    req: String,
+    mime: &'static str,
+) {
+    let srv = app.live_server().cloned();
+    app.job(move |_srv| {
+        let outcome = srv.and_then(|s| s.get_media_bytes(&req).ok()).and_then(|b| wasm_blob_url(&b, mime));
+        Box::new(move |app: &mut App, tx: &mut Tx| {
+            let applied = app.composer_ext.attach.store.finish_reply_media_load(kind, &key, token, href, outcome.clone());
+            if applied && outcome.is_none() {
+                crate::status_toast::fail(app, t!("rune.openIn.failed"), t!("rune.files.link.notFound"));
+            }
+            tx.instant();
+        }) as crate::jobs::Apply
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -506,6 +534,19 @@ pub(crate) fn load_video(
 ) -> session_view::media::ReplyMediaLoad {
     match try_load_media(app, Some(&key.0), href, false) {
         Ok(MediaResolution::Ready(src)) => session_view::media::ReplyMediaLoad::Ready(src),
+        #[cfg(target_arch = "wasm32")]
+        Ok(MediaResolution::AsyncBlob { req, mime }) => {
+            spawn_wasm_media_load(
+                app,
+                session_view::media::ClipKind::Video,
+                key.clone(),
+                token,
+                href.to_owned(),
+                req,
+                mime,
+            );
+            session_view::media::ReplyMediaLoad::Pending
+        }
         #[cfg(not(target_arch = "wasm32"))]
         Ok(MediaResolution::AuthDownload(cand)) => {
             spawn_auth_media_load(
@@ -547,6 +588,19 @@ pub(crate) fn load_media(
     for cand in session_view::media::parse::candidate_paths(dir.as_deref(), path, folder, lookup) {
         match try_load_media(app, sid.as_deref(), &cand, true) {
             Ok(MediaResolution::Ready(src)) => return session_view::media::ReplyMediaLoad::Ready(src),
+            #[cfg(target_arch = "wasm32")]
+            Ok(MediaResolution::AsyncBlob { req, mime }) => {
+                spawn_wasm_media_load(
+                    app,
+                    kind,
+                    key.clone(),
+                    token,
+                    cand,
+                    req,
+                    mime,
+                );
+                return session_view::media::ReplyMediaLoad::Pending;
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Ok(MediaResolution::AuthDownload(dl)) => auth_candidates.push(dl),
             Err(err) => {
