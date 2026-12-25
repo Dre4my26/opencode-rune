@@ -27,7 +27,11 @@ opencode-kit = { path = "../../crates/opencode-kit" }
 opencode-storage = { path = "../../crates/opencode-storage" }
 opencode-ui = { path = "../../crates/opencode-ui" }
 # `jspi` enables JS Promise Integration task fibers (`rune::task::start_runners`, `wait`, `sleep`).
-rune = { workspace = true, features = ["jspi"] }
+# `web-video` enables rune's browser video player (`<video>` element + WebGPU/WebGL2 external
+# image import). It is part of rune's default features, which this build switches off
+# (`default-features = false` in the workspace manifest), so without naming it here `Player`
+# reports `unsupported` on wasm32 and reply/file video never plays in the browser.
+rune = { workspace = true, features = ["jspi", "web-video"] }
 rune-kit = { workspace = true, features = ["mermaid"] }
 rune-theme-opencode = { workspace = true, features = ["slim-web-icons"] }
 wasm-bindgen = "0.2"

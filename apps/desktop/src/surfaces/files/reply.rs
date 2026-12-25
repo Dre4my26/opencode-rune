@@ -154,12 +154,26 @@ fn is_playable_media(path: &str, allow_audio: bool) -> bool {
     video::is_video(path) || (allow_audio && is_audio_file(path))
 }
 
+/// Whether a video or audio file has to be reached through the server rather than read where it
+/// lies. The browser build has no filesystem of its own — every workspace file lives on the
+/// server it is paired with, so it behaves as a remote session even when that server is local.
+fn media_via_server(app: &App, session: Option<&str>) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, session);
+        true
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        is_remote_session(app, session)
+    }
+}
+
 /// The path a Play control shows for `href`, and how to check its file is there, both decided
 /// from the text alone.
 fn media_preview(app: &App, session: Option<&str>, href: &str, allow_audio: bool) -> Option<(String, MediaProbe)> {
-    if !cfg!(any(target_os = "macos", target_os = "windows")) { return None; }
     let resolved = target(app, session, href, TargetMode::Display)?;
-    let remote = is_remote_session(app, session);
+    let remote = media_via_server(app, session);
     match resolved.link {
         // A machine's file streams through the server as a remote session's does.
         Link::Inside { path, .. } | Link::Machine { path, .. } if is_playable_media(&path, allow_audio) => {
@@ -182,6 +196,19 @@ fn media_preview(app: &App, session: Option<&str>, href: &str, allow_audio: bool
                 let shown = browser_policy::safe_local_reveal_path(&abs).map(display_local_path)?;
                 Some((shown, MediaProbe::Within { root, path }))
             }
+        }
+        // A path outside the workspace is still reachable through the server's file route when the
+        // file is served from another machine, which is what the browser build always does.
+        Link::Outside { path, .. } if remote && is_playable_media(&path, allow_audio) => {
+            let unsafe_char = path.chars().any(|c| {
+                let n = c as u32;
+                c.is_control()
+                    || matches!(n, 0x7f..=0x9f | 0x061c | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060 | 0x2066..=0x2069 | 0xfeff)
+            });
+            if browser_policy::is_raw_unc_href(&path) || unsafe_char {
+                return None;
+            }
+            Some((path.clone(), MediaProbe::Listed { directory: resolved.dir, path }))
         }
         Link::Outside { path, .. } if app.can_open_in() && !remote && is_playable_media(&path, allow_audio) => {
             // Pure lexical pre-check on display (zero disk/SMB/autofs I/O); full
@@ -315,13 +342,10 @@ enum MediaResolution {
 }
 
 fn try_load_media(app: &App, session: Option<&str>, href: &str, allow_audio: bool) -> Result<MediaResolution, LoadMediaError> {
-    if !cfg!(any(target_os = "macos", target_os = "windows")) {
-        return Err(LoadMediaError::Other(t!("rune.files.link.outside").to_owned()));
-    }
     let Some(resolved) = target(app, session, href, TargetMode::MediaClick) else {
         return Err(LoadMediaError::Other(t!("rune.files.link.outside").to_owned()));
     };
-    let remote = is_remote_session(app, session);
+    let remote = media_via_server(app, session);
     match resolved.link {
         Link::Inside { path, .. } | Link::Machine { path, .. } if is_playable_media(&path, allow_audio) => {
             let is_machine = crate::files::data::is_machine_file(&path);
@@ -341,7 +365,18 @@ fn try_load_media(app: &App, session: Option<&str>, href: &str, allow_audio: boo
                         }
                         #[cfg(target_arch = "wasm32")]
                         {
-                            Err(LoadMediaError::NotFound(t!("rune.files.link.notFound").to_owned()))
+                            // The browser's `<video>` cannot send an `Authorization` header, and
+                            // `stream_url` deliberately refuses password-protected servers. Read
+                            // the bytes through the authenticated API instead and hand the player
+                            // a `blob:` URL, which is same-origin and needs no credentials.
+                            let (req, _ext) = video::remote_read_request(&resolved.dir, &path);
+                            let mime = if is_audio_file(&path) { "audio/mpeg" } else { "video/mp4" };
+                            match srv.get_media_bytes(&req) {
+                                Ok(bytes) => wasm_blob_url(&bytes, mime)
+                                    .map(MediaResolution::Ready)
+                                    .ok_or_else(|| LoadMediaError::NotFound(t!("rune.files.link.notFound").to_owned())),
+                                Err(_) => Err(LoadMediaError::NotFound(t!("rune.files.link.notFound").to_owned())),
+                            }
                         }
                     }
                     srv => video::source(srv, &resolved.dir, &path)
@@ -364,6 +399,20 @@ fn try_load_media(app: &App, session: Option<&str>, href: &str, allow_audio: boo
         }
         _ => Err(LoadMediaError::Other(t!("rune.files.link.outside").to_owned())),
     }
+}
+
+/// Wraps fetched media bytes in a `blob:` URL the browser's media element can play without
+/// credentials. The URL stays valid for the page's lifetime, which is how long the clip is on
+/// screen; `web_sys::Url::create_object_url_with_blob` keeps the blob alive until revoked.
+#[cfg(target_arch = "wasm32")]
+fn wasm_blob_url(bytes: &[u8], mime: &str) -> Option<String> {
+    let array = js_sys::Uint8Array::from(bytes);
+    let parts = js_sys::Array::new();
+    parts.push(&array.buffer());
+    let opts = web_sys::BlobPropertyBag::new();
+    opts.set_type(mime);
+    let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).ok()?;
+    web_sys::Url::create_object_url_with_blob(&blob).ok()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -436,9 +485,6 @@ pub(crate) fn load_video(
     token: u64,
     href: &str,
 ) -> session_view::media::ReplyMediaLoad {
-    if !cfg!(any(target_os = "macos", target_os = "windows")) {
-        return session_view::media::ReplyMediaLoad::Failed;
-    }
     match try_load_media(app, Some(&key.0), href, false) {
         Ok(MediaResolution::Ready(src)) => session_view::media::ReplyMediaLoad::Ready(src),
         #[cfg(not(target_arch = "wasm32"))]
@@ -474,9 +520,6 @@ pub(crate) fn load_media(
     folder: Option<&str>,
     lookup: bool,
 ) -> session_view::media::ReplyMediaLoad {
-    if !cfg!(any(target_os = "macos", target_os = "windows")) {
-        return session_view::media::ReplyMediaLoad::Failed;
-    }
     let sid = resolve_session(app, Some(&key.0)).map(str::to_owned);
     let dir = sid.as_deref().map(|id| links::link_directory(app, id));
     let mut best_err: Option<LoadMediaError> = None;
