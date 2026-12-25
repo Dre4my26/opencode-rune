@@ -341,6 +341,52 @@ enum MediaResolution {
     AuthDownload(AuthMediaCandidate),
 }
 
+/// Resolves a video or audio file that has to be read through the server it lives on, rather
+/// than from the local filesystem. Used for remote sessions, machine files and the browser build.
+fn load_via_server(
+    app: &App,
+    dir: &str,
+    path: &str,
+    is_audio: bool,
+    is_machine: bool,
+    outside: bool,
+) -> Result<MediaResolution, LoadMediaError> {
+    let _ = (outside, is_machine);
+    match app.live_server() {
+        Some(srv) if srv.has_auth() => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let (req, ext) = video::remote_read_request(dir, path);
+                Ok(MediaResolution::AuthDownload(AuthMediaCandidate {
+                    req,
+                    ext,
+                    is_audio,
+                    is_machine,
+                    machine_path: path.to_owned(),
+                }))
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                // The browser's `<video>` cannot send an `Authorization` header, and `stream_url`
+                // deliberately refuses password-protected servers. Read the bytes through the
+                // authenticated API instead and hand the player a `blob:` URL, which is
+                // same-origin and needs no credentials.
+                let (req, _ext) = video::remote_read_request(dir, path);
+                let mime = if is_audio { "audio/mpeg" } else { "video/mp4" };
+                match srv.get_media_bytes(&req) {
+                    Ok(bytes) => wasm_blob_url(&bytes, mime)
+                        .map(MediaResolution::Ready)
+                        .ok_or_else(|| LoadMediaError::NotFound(t!("rune.files.link.notFound").to_owned())),
+                    Err(_) => Err(LoadMediaError::NotFound(t!("rune.files.link.notFound").to_owned())),
+                }
+            }
+        }
+        srv => video::source(srv, dir, path)
+            .map(MediaResolution::Ready)
+            .ok_or_else(|| LoadMediaError::NotFound(t!("rune.files.link.notFound").to_owned())),
+    }
+}
+
 fn try_load_media(app: &App, session: Option<&str>, href: &str, allow_audio: bool) -> Result<MediaResolution, LoadMediaError> {
     let Some(resolved) = target(app, session, href, TargetMode::MediaClick) else {
         return Err(LoadMediaError::Other(t!("rune.files.link.outside").to_owned()));
@@ -350,39 +396,7 @@ fn try_load_media(app: &App, session: Option<&str>, href: &str, allow_audio: boo
         Link::Inside { path, .. } | Link::Machine { path, .. } if is_playable_media(&path, allow_audio) => {
             let is_machine = crate::files::data::is_machine_file(&path);
             if remote || is_machine {
-                return match app.live_server() {
-                    Some(srv) if srv.has_auth() => {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            let (req, ext) = video::remote_read_request(&resolved.dir, &path);
-                            Ok(MediaResolution::AuthDownload(AuthMediaCandidate {
-                                req,
-                                ext,
-                                is_audio: is_audio_file(&path),
-                                is_machine,
-                                machine_path: path,
-                            }))
-                        }
-                        #[cfg(target_arch = "wasm32")]
-                        {
-                            // The browser's `<video>` cannot send an `Authorization` header, and
-                            // `stream_url` deliberately refuses password-protected servers. Read
-                            // the bytes through the authenticated API instead and hand the player
-                            // a `blob:` URL, which is same-origin and needs no credentials.
-                            let (req, _ext) = video::remote_read_request(&resolved.dir, &path);
-                            let mime = if is_audio_file(&path) { "audio/mpeg" } else { "video/mp4" };
-                            match srv.get_media_bytes(&req) {
-                                Ok(bytes) => wasm_blob_url(&bytes, mime)
-                                    .map(MediaResolution::Ready)
-                                    .ok_or_else(|| LoadMediaError::NotFound(t!("rune.files.link.notFound").to_owned())),
-                                Err(_) => Err(LoadMediaError::NotFound(t!("rune.files.link.notFound").to_owned())),
-                            }
-                        }
-                    }
-                    srv => video::source(srv, &resolved.dir, &path)
-                        .map(MediaResolution::Ready)
-                        .ok_or_else(|| LoadMediaError::NotFound(t!("rune.files.link.notFound").to_owned())),
-                };
+                return load_via_server(app, &resolved.dir, &path, is_audio_file(&path), is_machine, false);
             }
             let Some(root) = resolved.pinned else {
                 return Err(LoadMediaError::Other(t!("rune.files.link.outside").to_owned()));
@@ -391,6 +405,11 @@ fn try_load_media(app: &App, session: Option<&str>, href: &str, allow_audio: boo
             browser_policy::verify_local_regular_file_within_root(&abs, &root)
                 .map(|verified| MediaResolution::Ready(verified.path))
                 .map_err(from_local_path_error)
+        }
+        Link::Outside { path, .. } if remote && is_playable_media(&path, allow_audio) => {
+            // Outside the workspace, but still served by the machine the file lives on.
+            let is_machine = crate::files::data::is_machine_file(&path);
+            return load_via_server(app, &resolved.dir, &path, is_audio_file(&path), is_machine, true);
         }
         Link::Outside { path, .. } if app.can_open_in() && !remote && is_playable_media(&path, allow_audio) => {
             browser_policy::verify_local_regular_file(&path)
