@@ -12,17 +12,22 @@ use std::rc::Rc;
 
 use opencode_ui::video_overlay::{self, Effect, Event as OverlayEvent, Overlay};
 use pulldown_cmark::{Event, Parser, Tag};
-use rune::{Direction, El, Player, PlayerState, Tx, col, el, icon, text};
+use rune::{Color, Cx, Direction, El, Key, KeyEvent, Player, PlayerState, SurfaceFit, Tx, col, el, icon, text};
 
 use crate::media::{
-    ClipFace, ClipKind, ClipSlots, PLAY_ICON, ReplyMediaLoad, failed_clip_button, inline_play_pill,
+    ClipFace, ClipKey, ClipKind, ClipSlots, PLAY_ICON, ReplyMediaLoad, failed_clip_button,
+    inline_play_pill,
     parse::{format_reference_defs, has_visible_markdown, md_options, middle_truncate},
+    toggle_player,
 };
 use crate::{TimelineHost, palette::Pal};
 
 #[derive(Default)]
 pub(crate) struct Clips {
     slots: ClipSlots<Clip>,
+    /// The clip currently expanded over the window, if any. Only one at a time: expanding another
+    /// clip replaces this, and closing (Escape, the close button, a click on the backdrop) clears it.
+    fullscreen: std::cell::RefCell<Option<ClipKey>>,
 }
 
 struct Embed {
@@ -124,7 +129,7 @@ impl Clips {
         let (key, resolved) = self.slots.resolve_player(s, session, gallery_key, index, path, ClipKind::Video, Clip::new);
         let name = opencode_kit::path::basename(path);
         if let Some(clip) = resolved {
-            return self.render_clip::<S>(p, index, path, name, clip).size(size.0, size.1);
+            return self.render_clip::<S>(p, index, path, name, key, clip).size(size.0, size.1);
         }
         let loading = self.slots.is_loading(&key, path);
         let play = opencode_i18n::t!("rune.video.playInline");
@@ -192,6 +197,31 @@ impl Clips {
             })
     }
 
+    /// The clip expanded over the window, if any.
+    pub(crate) fn expanded(&self) -> Option<ClipKey> {
+        self.fullscreen.borrow().clone()
+    }
+
+    /// The expanded clip's player, when the slot is still alive.
+    pub(crate) fn expanded_clip(&self) -> Option<(ClipKey, Rc<Clip>)> {
+        let key = self.expanded()?;
+        let clip = self.slots.get_active(&key)?;
+        Some((key, clip))
+    }
+
+    /// Expands the clip under `key` over the window, replacing any other expanded clip.
+    pub(crate) fn expand(&self, key: ClipKey) {
+        *self.fullscreen.borrow_mut() = Some(key);
+        self.slots.invalidate();
+    }
+
+    /// Leaves fullscreen playback.
+    pub(crate) fn collapse(&self) {
+        if self.fullscreen.borrow_mut().take().is_some() {
+            self.slots.invalidate();
+        }
+    }
+
     pub(crate) fn has_active_work(&self) -> bool {
         self.slots.any_active(|c| {
             c.player.is_playing()
@@ -221,20 +251,21 @@ impl Clips {
         })
     }
 
-    fn render_clip<S: TimelineHost>(&self, p: &Pal, at: usize, href: &str, name: &str, clip: Rc<Clip>) -> El {
+    fn render_clip<S: TimelineHost>(&self, p: &Pal, at: usize, href: &str, name: &str, key: ClipKey, clip: Rc<Clip>) -> El {
         if ClipFace::of(&clip.player) == ClipFace::Failed {
             return failed_clip_button::<S>(p, format!("clip-{at}"), href.to_owned(), name, false, move || {
                 ClipFace::of(&clip.player) == ClipFace::Failed
             });
         }
-        transport::stage::<S>(p, clip, name).key(format!("clip-{at}"))
+        let expanded = self.expanded().as_ref() == Some(&key);
+        transport::stage::<S>(p, clip, name, key, expanded).key(format!("clip-{at}"))
     }
 
     fn view<S: TimelineHost>(&self, s: &S, p: &Pal, session: &str, row_key: &str, embed: &Embed) -> El {
         let Embed { end: at, display_path, href, name } = embed;
         let (key, resolved) = self.slots.resolve_player(s, session, row_key, *at, href, ClipKind::Video, Clip::new);
         if let Some(clip) = resolved {
-            return self.render_clip::<S>(p, *at, href, name, clip);
+            return self.render_clip::<S>(p, *at, href, name, key, clip);
         }
         let loading = self.slots.is_loading(&key, href);
         let play = opencode_i18n::t!("rune.video.playInline");
@@ -270,6 +301,70 @@ impl Clips {
             }
         })
     }
+}
+
+/// The video expanded over the whole window: a scrim, the clip fitted to the window and its
+/// transport, with a close button. Escape, the close button and a press on the backdrop return it
+/// to its place in the timeline.
+pub fn fullscreen<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
+    let Some((key, clip)) = s.media_store().videos.expanded_clip() else {
+        return Vec::new();
+    };
+    let name = opencode_i18n::t!("rune.video.fullscreen").to_owned();
+    let press = clip.clone();
+    let picture = el()
+        .key("video-fullscreen-picture")
+        .w_full()
+        .h_full()
+        .fill(Color::BLACK)
+        .center()
+        .video(&clip.player, SurfaceFit::Fit)
+        .label(name.clone())
+        .on_background_press(move |s: &mut S, tx: &mut Tx| {
+            toggle_player(&press.player);
+            press.refresh(s, tx);
+        });
+    let close_label = opencode_i18n::t!("ui.common.close");
+    let transport = transport::controls::<S>(&clip, &name, &key, true);
+    let close = el()
+        .key("video-fullscreen-close")
+        .size(44.0, 44.0)
+        .center()
+        .role("button")
+        .label(close_label.clone())
+        .help(close_label)
+        .focusable(true)
+        .focus_ring(1.0, -3.0, Color::WHITE.alpha(0.9))
+        .radius(22.0)
+        .hover(Color::WHITE.alpha(0.10))
+        .press(Color::WHITE.alpha(0.16))
+        .press_scale(0.96)
+        .child(text("×").font(crate::style::UI_SMALL).color(Color::WHITE))
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            s.media_store_mut().videos.collapse();
+            tx.instant();
+        })
+        .pin(Some(0.0), Some(12.0), Some(12.0), None);
+    let stage = el()
+        .key("video-fullscreen-stage")
+        .role("dialog")
+        .label(name)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(Color::BLACK)
+        .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if matches!(ev.key, Key::Escape) {
+                s.media_store_mut().videos.collapse();
+                tx.instant();
+                return true;
+            }
+            false
+        })
+        .child(picture)
+        .child(transport)
+        .child(close);
+    vec![stage]
 }
 
 pub(crate) fn reply<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src: &str, streaming: bool, render: impl Fn(Range<usize>, &str) -> El) -> Option<El> {

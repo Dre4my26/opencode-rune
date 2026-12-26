@@ -679,5 +679,7 @@
   "rune.sunset.thanks": "Thanks for trying this experiment and providing feedback.",
   "rune.sunset.body": "The blue OpenCode Dev app now runs on Rune with the latest changes. This orange app will not be updated.",
   "rune.sunset.download": "Download OpenCode Dev",
-  "rune.sunset.dismiss": "Not now"
+  "rune.sunset.dismiss": "Not now",
+  "rune.video.fullscreen": "Full screen",
+  "rune.video.exitFullscreen": "Exit full screen"
 }

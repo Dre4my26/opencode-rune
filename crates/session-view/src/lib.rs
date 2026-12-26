@@ -744,6 +744,7 @@ pub fn read_only<S: TimelineHost>(s: &S, p: &palette::Pal, id: &str, t: Option<&
 pub fn overlays<S: TimelineHost>(s: &S, p: &palette::Pal, cx: &mut Cx<S>) -> Vec<El> {
     let mut out = Vec::new();
     out.extend(images::viewer(s, p, cx));
+    out.extend(video::fullscreen(s, p, cx));
     out.extend(diagram::view(s, p, cx));
     out.extend(tools::details_overlay(s, p, cx));
     out

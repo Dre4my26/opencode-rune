@@ -7,7 +7,14 @@ use opencode_ui::video_overlay::Event;
 use rune::{Align, Color, El, Icon, SurfaceFit, TextStyle, Tx, col, el, icon, row, text};
 
 use super::{Clip, seek};
-use crate::media::{PAUSE_ICON, PLAY_ICON, format_clock, toggle_player};
+use crate::media::{ClipKey, PAUSE_ICON, PLAY_ICON, format_clock, toggle_player};
+
+/// Expand glyph for the transport's fullscreen button.
+const EXPAND: Icon = Icon {
+    name: "movie-expand",
+    view: 24.0,
+    body: r#"<path d="M9 4.5H4.5V9M15 4.5h4.5V9M9 19.5H4.5V15M15 19.5h4.5V15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
 use crate::{TimelineHost, palette::Pal, style::{INSTANT, UI_SMALL}};
 
 const SKIP: f64 = 15.0;
@@ -44,7 +51,7 @@ fn button<S: TimelineHost>(key: &'static str, label: String, content: El, width:
     })
 }
 
-fn controls<S: TimelineHost>(c: &Rc<Clip>, name: &str) -> El {
+pub(super) fn controls<S: TimelineHost>(c: &Rc<Clip>, name: &str, key: &ClipKey, expanded: bool) -> El {
     let playing = c.track.continuing(&c.player);
     let action = if playing { opencode_i18n::t!("lab.pause") } else { opencode_i18n::t!("lab.play") };
     let long = c.player.duration().is_some_and(|d| d >= 3600.0);
@@ -64,6 +71,7 @@ fn controls<S: TimelineHost>(c: &Rc<Clip>, name: &str) -> El {
         .child(button::<S>("back-15", opencode_i18n::t!("rune.video.back15").into(), skip_glyph(&BACK), 44.0, c, Some(-SKIP)))
         .child(button::<S>("transport", format!("{action}: {name}"), icon(if playing { &PAUSE_ICON } else { &PLAY_ICON }, 25.0).color(Color::WHITE), 52.0, c, None))
         .child(button::<S>("forward-15", opencode_i18n::t!("rune.video.forward15").into(), skip_glyph(&AHEAD), 44.0, c, Some(SKIP)))
+        .child(expand_button::<S>(c, key, expanded))
         .child(row().w(0.0).grow(1.0).min_w(time_w).justify_end().center_y().child(readout));
     let shown = c.shown();
     let hud = el().key("controls").w_full().h(HUD_HEIGHT)
@@ -77,7 +85,31 @@ fn controls<S: TimelineHost>(c: &Rc<Clip>, name: &str) -> El {
         .hover_group_focus().hover_motion(INSTANT, HUD_HIDE).child(hud)
 }
 
-pub(super) fn stage<S: TimelineHost>(p: &Pal, c: Rc<Clip>, name: &str) -> El {
+/// Expands the clip over the window (or collapses it back when it is already expanded).
+fn expand_button<S: TimelineHost>(c: &Rc<Clip>, key: &ClipKey, expanded: bool) -> El {
+    let clip = c.clone();
+    let key = key.clone();
+    let label = if expanded {
+        opencode_i18n::t!("rune.video.exitFullscreen")
+    } else {
+        opencode_i18n::t!("rune.video.fullscreen")
+    };
+    el().key("fullscreen").size(44.0, 44.0).center().role("button").label(label.clone()).help(label)
+        .focusable(true).focus_ring(1.0, -3.0, Color::WHITE.alpha(0.9)).radius(22.0)
+        .hover(Color::WHITE.alpha(0.10)).press(Color::WHITE.alpha(0.16)).press_scale(0.96)
+        .child(icon(&EXPAND, 22.0).color(Color::WHITE))
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            if expanded {
+                s.media_store_mut().videos.collapse();
+            } else {
+                s.media_store_mut().videos.expand(key.clone());
+            }
+            clip.refresh(s, tx);
+            tx.instant();
+        })
+}
+
+pub(super) fn stage<S: TimelineHost>(p: &Pal, c: Rc<Clip>, name: &str, key: ClipKey, expanded: bool) -> El {
     // Bound the stage, not the movie: ordinary clips get their exact aspect; very thin
     // clips get centered letterboxing so their controls still have room.
     let ratio = c.player.natural_size().filter(|&(w, h)| w > 0 && h > 0)
@@ -100,5 +132,5 @@ pub(super) fn stage<S: TimelineHost>(p: &Pal, c: Rc<Clip>, name: &str) -> El {
             else { tx.live_only(); }
         })
         .child(picture)
-        .child(controls::<S>(&c, name))
+        .child(controls::<S>(&c, name, &key, expanded))
 }
